@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sniper Mode
-// @version      1.1.0
-// @description  Alt/Option+D to aim, scroll to pick a layer, drag to group, click to hide. Springs, blur and shaders included, vibecoded.
+// @version      1.2.0
+// @description  Alt/Option+D to aim, scroll to pick a layer, drag to group, click to hide. Springs, blur and shaders included, Vibecoded.
 // @match        *://*/*
 // @run-at       document-start
 // @noframes
@@ -90,6 +90,8 @@
   let drag = null;             // { x, y, moved, base }
   let skipClick = false;       // the click that follows a drag is not a real click
   let peek = null;             // group member hovered in the list
+  let ghosts = new WeakSet();  // see-through overlays found under the pointer
+  let inerted = [];            // elements whose `inert` we lifted while aiming
   const bursts = [];           // dissolve effects in flight
   let ripple = null;
 
@@ -205,7 +207,11 @@
   }
 
   function raise() {
-    if (!ui.host.isConnected) document.documentElement.appendChild(ui.host);
+    let home = document.documentElement;
+    try {   // live inside an open modal dialog, or we can't be clicked
+      home = [...document.querySelectorAll('dialog:modal')].filter((d) => d.getClientRects().length).pop() || home;
+    } catch { /* no :modal support */ }
+    if (ui.host.parentNode !== home) home.appendChild(ui.host);
     try {
       if (ui.host.matches(':popover-open')) ui.host.hidePopover();
       ui.host.showPopover();
@@ -364,6 +370,62 @@
     return out;
   }
 
+  /* ───────────────────────── seeing through overlays ───────────────────────── */
+
+  const MEDIA = 'img,svg,video,canvas,iframe,input,textarea,select,object,embed';
+
+  const clear = (color) => color === 'transparent' || /(,|\/)\s*0(\.0[0-4]\d*)?\)$/.test(color) && /rgba|\//.test(color);
+
+  // opacity multiplies down the tree, so ask every ancestor
+  function opacityOf(node) {
+    let o = 1;
+    for (let n = node; n && o > 0.05; n = n.parentElement || n.getRootNode().host) o *= Number(getComputedStyle(n).opacity);
+    return o;
+  }
+
+  const fills = (s) => s.backgroundImage !== 'none' || s.boxShadow !== 'none' || !clear(s.backgroundColor) ||
+    (parseFloat(s.borderTopWidth) > 0 && s.borderTopStyle !== 'none' && !clear(s.borderTopColor));
+
+  // does this element draw something right here, not just somewhere?
+  function showsAt(node, x, y) {
+    if (node.matches(MEDIA) || node.closest('svg')) return true;
+    if (fills(getComputedStyle(node))) return true;
+    for (const pseudo of ['::before', '::after']) {
+      const s = getComputedStyle(node, pseudo);
+      if (s.content !== 'none' && s.opacity !== '0' && s.visibility !== 'hidden' && fills(s)) return true;
+    }
+    const range = document.createRange();
+    return [...node.childNodes].some((c) => {
+      if (c.nodeType !== 3 || !c.data.trim()) return false;
+      range.selectNodeContents(c);
+      return [...range.getClientRects()].some((r) => inside(r, x, y));
+    });
+  }
+
+  const isEmpty = (node) => !node.shadowRoot && !node.matches(MEDIA) && !node.querySelector(MEDIA) && !textOf(node);
+
+  // Reorders a stack so that real content comes first and see-through layers sink to the bottom.
+  function seeThrough(list, x, y) {
+    const shows = list.map((n) => showsAt(n, x, y));
+    const real = [], ghost = [];
+    list.forEach((node, i) => {
+      const s = getComputedStyle(node);
+      const r = node.getBoundingClientRect();
+      const huge = r.width * r.height > innerWidth * innerHeight * 0.6;
+      const veil = huge && isEmpty(node) &&                       // dimming scrims and click blockers
+        (/rgba|\/|transparent/.test(s.backgroundColor) || Number(s.opacity) < 0.98);
+      const hollow = !shows[i] && !list.some((o, j) => o !== node && shows[j] && holds(node, o)) &&
+        (isEmpty(node) ||                                         // ripples, invisible hit areas
+          ((s.position === 'absolute' || s.position === 'fixed') && // empty part of a floating layer
+            list.some((o, j) => j > i && shows[j] && !holds(o, node) && !holds(node, o))));
+      if (veil || hollow || opacityOf(node) <= 0.05) { ghosts.add(node); ghost.push(node); }
+      else { ghosts.delete(node); real.push(node); }
+    });
+    return [...real, ...ghost];
+  }
+
+  const pick = (x, y) => seeThrough(stackAt(x, y), x, y);
+
   const KINDS = {
     a: 'Link', img: 'Image', svg: 'Icon', video: 'Video', iframe: 'Embedded frame', button: 'Button',
     input: 'Input', textarea: 'Text field', nav: 'Navigation', header: 'Header', footer: 'Footer',
@@ -398,7 +460,7 @@
 
   function aim() {
     aimDirty = false;
-    stack = stackAt(mouse.x, mouse.y);
+    stack = pick(mouse.x, mouse.y);
     index = 0;
     if (!group.length) {       // during review the pill stays put so you can reach it
       pillAtTop = mouse.y > innerHeight * 0.6 ? true : mouse.y < innerHeight * 0.4 ? false : pillAtTop;
@@ -416,7 +478,7 @@
       el('span', 'badge', row, d.tag);
       const text = el('div', 'text', row);
       el('div', 'title', text, d.title);
-      el('div', 'sub', text, d.selector);
+      el('div', 'sub', text, ghosts.has(node) ? `overlay · ${d.selector}` : d.selector);
     });
     updatePill();
   }
@@ -499,7 +561,8 @@
     const left = Math.max(r.left, box.left, 0), right = Math.min(r.right, box.right, innerWidth - 1);
     const top = Math.max(r.top, box.top, 0), bottom = Math.min(r.bottom, box.bottom, innerHeight - 1);
     return [[0.5, 0.5], [0.15, 0.15], [0.85, 0.15], [0.15, 0.85], [0.85, 0.85]].some(([fx, fy]) => {
-      const first = stackAt(left + (right - left) * fx, top + (bottom - top) * fy).find(paintsItself);
+      const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
+      const first = pick(x, y).find((n) => !ghosts.has(n) && showsAt(n, x, y));
       return !first || holds(node, first) || holds(first, node);
     });
   }
@@ -513,7 +576,7 @@
       const w = Math.min(r.right, box.right) - Math.max(r.left, box.left);
       const h = Math.min(r.bottom, box.bottom) - Math.max(r.top, box.top);
       const enclosed = w > 0 && h > 0 && r.width > 3 && r.height > 3 && (w * h) / (r.width * r.height) >= 0.8;
-      if (enclosed && getComputedStyle(node).visibility !== 'hidden' && hasContent(node) && !isListWrapper(node)) {
+      if (enclosed && getComputedStyle(node).visibility !== 'hidden' && opacityOf(node) > 0.05 && hasContent(node) && !isListWrapper(node)) {
         if (onTop(node, r, box)) out.push(node);
         else collect(box, node, out);
       } else if (node.localName !== 'svg') {
@@ -738,6 +801,7 @@
         r.anim?.cancel();
         r.node.style.setProperty('display', 'none', 'important');
       }
+      raise();                 // in case we just hid the dialog we were living in
       if (active) { locked = false; aimDirty = true; }
       wake();
     };
@@ -833,6 +897,8 @@
     ui.pill.style.pointerEvents = on ? 'auto' : 'none';
     if (on) {
       raise();
+      inerted = [...document.querySelectorAll('[inert]')];
+      for (const n of inerted) n.removeAttribute('inert');
       // lets us hit-test things the page marked as unclickable
       forceStyle = GM_addStyle('*, *::before, *::after { pointer-events: auto !important; }');
       ripple = { x: mouse.x, y: mouse.y, start: performance.now() };
@@ -844,6 +910,9 @@
     } else {
       forceStyle?.remove();
       forceStyle = null;
+      for (const n of inerted) n.setAttribute('inert', '');
+      inerted = [];
+      raise();
       cardWanted = false;
       sp.py.t = -30;
     }
